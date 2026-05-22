@@ -1,0 +1,6 @@
+{
+  "name": "Shree Balaji Store",
+  "description": "Digital credit ledger (khata) system for Shree Balaji Store, enabling credit tracking and payment updates for workers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
