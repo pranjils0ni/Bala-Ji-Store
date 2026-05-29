@@ -4,6 +4,9 @@ import androidx.room.*
 import com.example.data.models.Customer
 import com.example.data.models.Transaction
 import com.example.data.models.Dispute
+import com.example.data.models.HelpRequest
+import com.example.data.models.ChatMessage
+import com.example.data.models.AppNotification
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -25,6 +28,9 @@ interface CustomerDao {
 
     @Query("SELECT MAX(billNumber) FROM customers WHERE isApproved = 1")
     suspend fun getMaxBillNumber(): Int?
+
+    @Query("SELECT COUNT(*) FROM customers")
+    suspend fun getCustomersCount(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCustomer(customer: Customer): Long
@@ -68,3 +74,49 @@ interface DisputeDao {
     @Query("UPDATE disputes SET isResolved = 1 WHERE id = :id")
     suspend fun resolveDispute(id: Int)
 }
+
+@Dao
+interface HelpRequestDao {
+    @Query("SELECT * FROM help_requests ORDER BY timestamp DESC")
+    fun getAllHelpRequestsFlow(): Flow<List<HelpRequest>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHelpRequest(helpRequest: HelpRequest): Long
+
+    @Query("UPDATE help_requests SET isResolved = 1 WHERE id = :id")
+    suspend fun resolveHelpRequest(id: Int)
+
+    @Query("DELETE FROM help_requests WHERE id = :id")
+    suspend fun deleteHelpRequest(id: Int)
+}
+
+@Dao
+interface ChatMessageDao {
+    @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
+    fun getAllMessagesFlow(): Flow<List<ChatMessage>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMessage(message: ChatMessage): Long
+
+    @Query("DELETE FROM chat_messages")
+    suspend fun deleteAllMessages()
+}
+
+@Dao
+interface AppNotificationDao {
+    @Query("SELECT * FROM app_notifications ORDER BY timestamp DESC")
+    fun getAllNotificationsFlow(): Flow<List<AppNotification>>
+
+    @Query("SELECT * FROM app_notifications WHERE username = :username OR username = 'ALL' ORDER BY timestamp DESC")
+    fun getNotificationsForUserFlow(username: String): Flow<List<AppNotification>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertNotification(notification: AppNotification): Long
+
+    @Query("UPDATE app_notifications SET isRead = 1 WHERE username = :username OR username = 'ALL'")
+    suspend fun markAllAsReadForUser(username: String)
+
+    @Query("DELETE FROM app_notifications")
+    suspend fun deleteAllNotifications()
+}
+

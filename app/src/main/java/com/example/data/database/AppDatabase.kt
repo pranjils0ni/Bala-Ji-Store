@@ -7,12 +7,18 @@ import androidx.room.RoomDatabase
 import com.example.data.models.Customer
 import com.example.data.models.Transaction
 import com.example.data.models.Dispute
+import com.example.data.models.HelpRequest
+import com.example.data.models.ChatMessage
+import com.example.data.models.AppNotification
 
-@Database(entities = [Customer::class, Transaction::class, Dispute::class], version = 1, exportSchema = false)
+@Database(entities = [Customer::class, Transaction::class, Dispute::class, HelpRequest::class, ChatMessage::class, AppNotification::class], version = 4, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun customerDao(): CustomerDao
     abstract fun transactionDao(): TransactionDao
     abstract fun disputeDao(): DisputeDao
+    abstract fun helpRequestDao(): HelpRequestDao
+    abstract fun chatMessageDao(): ChatMessageDao
+    abstract fun appNotificationDao(): AppNotificationDao
 
     companion object {
         @Volatile

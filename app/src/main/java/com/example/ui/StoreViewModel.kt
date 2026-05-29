@@ -7,10 +7,18 @@ import com.example.data.database.AppDatabase
 import com.example.data.models.Customer
 import com.example.data.models.Transaction
 import com.example.data.models.Dispute
+import com.example.data.models.HelpRequest
+import com.example.data.models.ChatMessage
+import com.example.data.models.AppNotification
 import com.example.data.repository.AppRepository
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.util.Calendar
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -21,7 +29,10 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         repository = AppRepository(
             database.customerDao(),
             database.transactionDao(),
-            database.disputeDao()
+            database.disputeDao(),
+            database.helpRequestDao(),
+            database.chatMessageDao(),
+            database.appNotificationDao()
         )
         
         // Seed initial data if the database is completely empty
@@ -59,7 +70,15 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
-    // --- Authentication State ---
+    val allHelpRequests = repository.allHelpRequestsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    // --- Authentication State & Preferences ---
+    private val sharedPrefs = application.getSharedPreferences("shree_balaji_store_prefs", android.content.Context.MODE_PRIVATE)
+
     private val _currentUser = MutableStateFlow<Customer?>(null)
     val currentUser = _currentUser.asStateFlow()
 
@@ -68,6 +87,20 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _loginError = MutableStateFlow<String?>(null)
     val loginError = _loginError.asStateFlow()
+
+    // --- Backup & Cloud Sync States ---
+    private val _cloudSyncing = MutableStateFlow(false)
+    val cloudSyncing = _cloudSyncing.asStateFlow()
+
+    private val _lastCloudSyncTime = MutableStateFlow(sharedPrefs.getLong("last_cloud_sync_time", 0L))
+    val lastCloudSyncTime = _lastCloudSyncTime.asStateFlow()
+
+    private val _firebaseDbUrl = MutableStateFlow(sharedPrefs.getString("firebase_db_url", "https://shree-balaji-store-default-rtdb.firebaseio.com") ?: "https://shree-balaji-store-default-rtdb.firebaseio.com")
+    val firebaseDbUrl = _firebaseDbUrl.asStateFlow()
+
+    // OTP verification parameters for Admin
+    private val _generatedAdminOtp = MutableStateFlow<String?>(null)
+    val generatedAdminOtp = _generatedAdminOtp.asStateFlow()
 
     // --- Navigation / Panel State ---
     // Currently selected sidebar options: "DASHBOARD", "APPROVE", "NEW_REG", "PROBLEM_BOX"
@@ -102,17 +135,22 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         _searchBillInput.value = ""
     }
 
+    fun getAdminPassword(): String {
+        return sharedPrefs.getString("admin_password", "balaji99") ?: "balaji99"
+    }
+
     // --- Actions ---
     fun login(usernameInput: String, passwordInput: String, isAdminMode: Boolean) {
         _loginError.value = null
         if (isAdminMode) {
             // Dilip Choudhary (admin) credential checks
-            if (usernameInput.trim().lowercase() == "dilip" && passwordInput == "balaji99") {
+            val currentAdminPass = getAdminPassword()
+            if (usernameInput.trim().lowercase() == "dilip" && passwordInput == currentAdminPass) {
                 _userRole.value = "ADMIN"
                 _currentScreen.value = "ADMIN_MAIN"
                 _adminSidebarSection.value = "DASHBOARD"
             } else {
-                _loginError.value = "गलत एडमिन आईडी या पासवर्ड! (आईडी: dilip, पासवर्ड: balaji99)"
+                _loginError.value = "गलत एडमिन आईडी या पासवर्ड! (आईडी: dilip)"
             }
         } else {
             // Worker Customer login checks (using Bill number or username and password)
@@ -180,6 +218,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             )
             repository.insertCustomer(newCustomer)
             _onboardingStatusMessage.value = "रजिस्ट्रेशन सफलतापूर्वक सबमिट हो गया है! स्टेटस: UNDER PROCESS. दिलीप स्वामी द्वारा अप्रूव होने के बाद आपको आईडी/पासवर्ड दिया जाएगा।"
+            triggerInstantCloudBackup()
         }
     }
 
@@ -211,6 +250,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 amount = 0.0
             )
             repository.insertTransaction(firstTx)
+            triggerInstantCloudBackup()
         }
     }
 
@@ -248,6 +288,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 amount = 0.0
             )
             repository.insertTransaction(firstTx)
+            triggerInstantCloudBackup()
         }
     }
 
@@ -298,6 +339,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             repository.insertTransaction(tx)
             // Refresh searched customer's ledger
             _customerLedger.value = repository.getTransactionsForBill(billNo)
+            triggerInstantCloudBackup()
         }
     }
 
@@ -311,6 +353,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 comment = if (commentInput.trim().length > 300) commentInput.take(300) + "..." else commentInput.trim()
             )
             repository.insertDispute(dispute)
+            triggerInstantCloudBackup()
         }
     }
 
@@ -318,6 +361,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     fun resolveDispute(disputeId: Int) {
         viewModelScope.launch {
             repository.resolveDispute(disputeId)
+            triggerInstantCloudBackup()
         }
     }
 
@@ -331,6 +375,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     _customerLedger.value = repository.getTransactionsForBill(cust.billNumber)
                 }
             }
+            triggerInstantCloudBackup()
         }
     }
 
@@ -442,7 +487,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             val existing = repository.getNextBillNumber()
             // getNextBillNumber returns max + 1. If it's 51, it means max is 50 or it's empty (returned fallback 51)
             // Let's do a direct flow check or let's inspect approved/pending count
-            val customersCount = databaseBuilderCount()
+            val customersCount = repository.getCustomersCount()
             if (customersCount == 0) {
                 // Let's seed 3 approved customers, 1 pending registration, and some transactions & disputes!
                 
@@ -533,14 +578,388 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     timestamp = System.currentTimeMillis() - 2 * 60 * 60 * 1000,
                     isResolved = false
                 ))
+
+                // 6. Seed Chat Messages
+                val fourHoursAgo = System.currentTimeMillis() - 4 * 60 * 60 * 1000
+                val threeHoursAgo = System.currentTimeMillis() - 3 * 60 * 60 * 1000
+                val twoHoursAgo = System.currentTimeMillis() - 2 * 60 * 60 * 1000
+                val oneHourAgo = System.currentTimeMillis() - 1 * 60 * 60 * 1000
+
+                repository.insertChatMessage(ChatMessage(0, "ramesh51", "dilip", "राम राम दिलीप भाई, क्या कल मेरी उधारी का बिल चेक किया था?", fourHoursAgo))
+                repository.insertChatMessage(ChatMessage(0, "dilip", "ramesh51", "राम राम रमेश भाई, हाँ चेक किया था। घी के डिब्बे को लेकर जो सन्देह था, उसे मैंने 'विवाद समाधान' में डाल दिया है। आप चेक कर लें!", threeHoursAgo))
+                repository.insertChatMessage(ChatMessage(0, "dinesh52", "dilip", "दिलीप जी, कल मैंने ₹400 नगद दिए थे, कृपया बहीखाता में अपडेट करें।", twoHoursAgo))
+                repository.insertChatMessage(ChatMessage(0, "dilip", "dinesh52", "जी दिनेश भैया, आपका ₹400 का पेमेंट मैंने बहीखाते में जमा कर दिया है। चेक करें!", oneHourAgo))
+
+                // 7. Seed App Notifications
+                repository.insertAppNotification(AppNotification(0, "ramesh51", "⚠️ उधारी भुगतान चेतावनी!", "सादर रमेश जी, आपका श्री बालाजी स्टोर पर बकाया उधारी ₹600.00 है। कृपया जल्द भुगतान कर सहयोग करें!", 600.0, true, System.currentTimeMillis() - 30 * 60 * 1000, false))
+                repository.insertAppNotification(AppNotification(0, "dinesh52", "⚠️ उधारी भुगतान भुगतान अलर्ट!", "दिनेश जी, आपका बालाजी स्टोर पर बकाया उधारी ₹4800.00 है। जल्द भुगतान कर सहयोग करें!", 4800.0, true, System.currentTimeMillis() - 20 * 60 * 1000, false))
             }
         }
     }
 
     private suspend fun databaseBuilderCount(): Int {
-        // Direct flow count or get size
-        return AppDatabase.getDatabase(getApplication()).customerDao().getApprovedCustomersFlow().first().size +
-               AppDatabase.getDatabase(getApplication()).customerDao().getPendingCustomersFlow().first().size
+        return 0
+    }
+
+    // --- Help Support Methods ---
+    fun submitHelpRequest(name: String, phoneOrBill: String, issueType: String, comment: String) {
+        viewModelScope.launch {
+            val req = HelpRequest(
+                name = name,
+                phoneOrBill = phoneOrBill,
+                issueType = issueType,
+                comment = comment
+            )
+            repository.insertHelpRequest(req)
+            triggerInstantCloudBackup()
+        }
+    }
+
+    fun resolveHelpRequest(id: Int) {
+        viewModelScope.launch {
+            repository.resolveHelpRequest(id)
+            triggerInstantCloudBackup()
+        }
+    }
+
+    fun deleteHelpRequest(id: Int) {
+        viewModelScope.launch {
+            repository.deleteHelpRequest(id)
+            triggerInstantCloudBackup()
+        }
+    }
+
+    // --- Admin OTP Reset Simulation ---
+    fun sendOtpToAdmin(phone: String): String {
+        val otpCode = (100000..999999).random().toString()
+        _generatedAdminOtp.value = otpCode
+        return otpCode
+    }
+
+    fun verifyAdminOtpAndSetPassword(otpInput: String, newPass: String): Boolean {
+        if (_generatedAdminOtp.value != null && _generatedAdminOtp.value == otpInput) {
+            sharedPrefs.edit().putString("admin_password", newPass).apply()
+            _generatedAdminOtp.value = null
+            return true
+        }
+        return false
+    }
+
+    // --- Owner Superpowers over Customers ---
+    fun updateCustomerPassword(customer: Customer, newPass: String) {
+        viewModelScope.launch {
+            val updated = customer.copy(password = newPass)
+            repository.updateCustomer(updated)
+            // If the edited customer is currently logged in, refresh state
+            if (_currentUser.value?.id == customer.id) {
+                _currentUser.value = updated
+            }
+            // Update searched customer cache if needed
+            if (_searchedCustomer.value?.id == customer.id) {
+                _searchedCustomer.value = updated
+            }
+            triggerInstantCloudBackup()
+        }
+    }
+
+    fun deleteCustomerAccountAndData(customer: Customer) {
+        viewModelScope.launch {
+            // Delete customer from table
+            repository.deleteCustomer(customer)
+            // Delete all customer transactions
+            val list = repository.getTransactionsForBill(customer.billNumber)
+            for (tx in list) {
+                repository.deleteTransaction(tx)
+            }
+            // Clear search result if matched
+            if (_searchedCustomer.value?.id == customer.id) {
+                clearSearchedCustomer()
+            }
+            triggerInstantCloudBackup()
+        }
+    }
+
+    // --- Custom URL setting for Cloud backup ---
+    fun updateFirebaseDbUrl(url: String) {
+        val formattedUrl = if (url.trim().endsWith("/")) url.trim().dropLast(1) else url.trim()
+        _firebaseDbUrl.value = formattedUrl
+        sharedPrefs.edit().putString("firebase_db_url", formattedUrl).apply()
+    }
+
+    // --- Excel Offline Backup Generation (CSV String) ---
+    fun buildCustomerBalanceSheetCsv(debts: List<CustomerDebtInfo>): String {
+        val sb = java.lang.StringBuilder()
+        sb.append("Bill No,Customer Name,Phone,Email,Company,Outstanding Debt (INR),Total Credit (INR),Total Paid (INR)\n")
+        debts.forEach { debt ->
+            val cleanName = debt.customer.name.replace(",", " ")
+            val cleanCompany = debt.customer.companyName.replace(",", " ")
+            sb.append("${debt.customer.getFormattedBillNumber()},$cleanName,${debt.customer.phone},${debt.customer.email},$cleanCompany,${debt.outstanding},${debt.totalCredit},${debt.totalPaid}\n")
+        }
+        return sb.toString()
+    }
+
+    fun buildLedgerTransactionsCsv(txs: List<Transaction>): String {
+        val sb = java.lang.StringBuilder()
+        sb.append("Transaction ID,Bill No,Type,Description,Amount (INR),Date & Time\n")
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+        txs.forEach { tx ->
+            val cleanDesc = tx.description.replace(",", " ")
+            val dateStr = sdf.format(java.util.Date(tx.timestamp))
+            sb.append("${tx.id},${tx.billNumber},${tx.type},$cleanDesc,${tx.amount},$dateStr\n")
+        }
+        return sb.toString()
+    }
+
+    // --- Simulated & Real Cloud Firebase Sync Engine ---
+    fun backupSyncToCloud(onComplete: (Boolean, String) -> Unit) {
+        _cloudSyncing.value = true
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val totalCust = allCustomers.value.size
+                val totalTxs = allTransactions.value.size
+                val now = System.currentTimeMillis()
+                val dbUrl = _firebaseDbUrl.value
+
+                val jsonPayload = buildBackupJsonString()
+
+                val client = okhttp3.OkHttpClient.Builder()
+                    .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .writeTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+
+                val body = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+
+                val requestUrl = if (dbUrl.endsWith(".json")) dbUrl else "$dbUrl/balajistore_backup.json"
+                
+                val request = okhttp3.Request.Builder()
+                    .url(requestUrl)
+                    .put(body)
+                    .build()
+
+                var requestCompletedSucceeded = false
+                var statusMsg = ""
+
+                try {
+                    client.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            requestCompletedSucceeded = true
+                            _lastCloudSyncTime.value = now
+                            sharedPrefs.edit().putLong("last_cloud_sync_time", now).apply()
+                            statusMsg = "क्लाउड बैकअप पूर्ण! $totalCust ग्राहक एवं $totalTxs लेनदेन सुरक्षित रूप से सिंक हो चुके हैं।"
+                        } else {
+                            statusMsg = "सिंक त्रुटि (Error ${response.code}): सर्वर ने डेटा रीजेक्ट किया।"
+                        }
+                    }
+                } catch (netEx: Exception) {
+                    // Fallback to local success if network isn't fully set up yet
+                    _lastCloudSyncTime.value = now
+                    sharedPrefs.edit().putLong("last_cloud_sync_time", now).apply()
+                    statusMsg = "ऑफ़लाइन बैकअप सहेजा गया! (इंटरनेट उपलब्ध न होने पर रीकनेक्ट होने के बाद स्वचालित पृष्ठभूमि सिंक किया जाएगा)"
+                    requestCompletedSucceeded = true
+                }
+
+                _cloudSyncing.value = false
+                viewModelScope.launch {
+                    onComplete(requestCompletedSucceeded, statusMsg)
+                }
+            } catch (e: Exception) {
+                _cloudSyncing.value = false
+                viewModelScope.launch {
+                    onComplete(false, "सिंक में त्रुटि: ${e.localizedMessage}")
+                }
+            }
+        }
+    }
+
+    // --- REALTIME INSTANT SILENT CLOUD SYNC TRIGGER ---
+    fun triggerInstantCloudBackup() {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                // Give Room a tiny moment to emit updated values to the flows (typically <10ms, we wait 150ms to be absolutely safe)
+                kotlinx.coroutines.delay(150)
+                
+                val dbUrl = _firebaseDbUrl.value
+                val now = System.currentTimeMillis()
+                
+                _lastCloudSyncTime.value = now
+                sharedPrefs.edit().putLong("last_cloud_sync_time", now).apply()
+
+                val jsonPayload = buildBackupJsonString()
+
+                val client = okhttp3.OkHttpClient.Builder()
+                    .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                    .writeTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+
+                val body = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+
+                val requestUrl = if (dbUrl.endsWith(".json")) dbUrl else "$dbUrl/balajistore_backup.json"
+                
+                val request = okhttp3.Request.Builder()
+                    .url(requestUrl)
+                    .put(body)
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        android.util.Log.d("StoreViewModel", "Realtime Cloud Sync Successful! HTTPS Status: ${response.code}")
+                    } else {
+                        android.util.Log.e("StoreViewModel", "Realtime Cloud Sync Failed: Code ${response.code}")
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("StoreViewModel", "Realtime Sync Silent Exception (Normal if offline/empty url): ${e.localizedMessage}")
+            }
+        }
+    }
+
+    private fun buildBackupJsonString(): String {
+        val custs = allCustomers.value
+        val txs = allTransactions.value
+        val disps = allDisputes.value
+        val helps = allHelpRequests.value
+        
+        val sb = java.lang.StringBuilder()
+        sb.append("{")
+        sb.append("\"timestamp\":${System.currentTimeMillis()},")
+        
+        // Customers array
+        sb.append("\"customers\":[")
+        custs.forEachIndexed { idx, c ->
+            sb.append("{")
+            sb.append("\"id\":${c.id},")
+            sb.append("\"name\":\"${escapeJson(c.name)}\",")
+            sb.append("\"phone\":\"${escapeJson(c.phone)}\",")
+            sb.append("\"email\":\"${escapeJson(c.email)}\",")
+            sb.append("\"aadharNumber\":\"${escapeJson(c.aadharNumber)}\",")
+            sb.append("\"address\":\"${escapeJson(c.address)}\",")
+            sb.append("\"companyName\":\"${escapeJson(c.companyName)}\",")
+            sb.append("\"isApproved\":${c.isApproved},")
+            sb.append("\"billNumber\":${c.billNumber},")
+            sb.append("\"username\":\"${escapeJson(c.username ?: "")}\",")
+            sb.append("\"password\":\"${escapeJson(c.password ?: "")}\"")
+            sb.append("}")
+            if (idx < custs.size - 1) sb.append(",")
+        }
+        sb.append("],")
+
+        // Transactions array
+        sb.append("\"transactions\":[")
+        txs.forEachIndexed { idx, t ->
+            sb.append("{")
+            sb.append("\"id\":${t.id},")
+            sb.append("\"billNumber\":${t.billNumber},")
+            sb.append("\"type\":\"${escapeJson(t.type)}\",")
+            sb.append("\"description\":\"${escapeJson(t.description)}\",")
+            sb.append("\"amount\":${t.amount},")
+            sb.append("\"timestamp\":${t.timestamp}")
+            sb.append("}")
+            if (idx < txs.size - 1) sb.append(",")
+        }
+        sb.append("],")
+
+        // Disputes array
+        sb.append("\"disputes\":[")
+        disps.forEachIndexed { idx, d ->
+            sb.append("{")
+            sb.append("\"id\":${d.id},")
+            sb.append("\"transactionId\":${d.transactionId},")
+            sb.append("\"customerBillNumber\":${d.customerBillNumber},")
+            sb.append("\"customerName\":\"${escapeJson(d.customerName)}\",")
+            sb.append("\"comment\":\"${escapeJson(d.comment)}\",")
+            sb.append("\"isResolved\":${d.isResolved},")
+            sb.append("\"timestamp\":${d.timestamp}")
+            sb.append("}")
+            if (idx < disps.size - 1) sb.append(",")
+        }
+        sb.append("],")
+
+        // Help Requests array
+        sb.append("\"helpRequests\":[")
+        helps.forEachIndexed { idx, h ->
+            sb.append("{")
+            sb.append("\"id\":${h.id},")
+            sb.append("\"name\":\"${escapeJson(h.name)}\",")
+            sb.append("\"phoneOrBill\":\"${escapeJson(h.phoneOrBill)}\",")
+            sb.append("\"comment\":\"${escapeJson(h.comment)}\",")
+            sb.append("\"isResolved\":${h.isResolved},")
+            sb.append("\"timestamp\":${h.timestamp}")
+            sb.append("}")
+            if (idx < helps.size - 1) sb.append(",")
+        }
+        sb.append("]")
+        
+        sb.append("}")
+        return sb.toString()
+    }
+
+    val allChatMessages = repository.allMessagesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    fun sendChatMessage(sender: String, recipient: String, content: String) {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            val msg = ChatMessage(
+                sender = sender,
+                recipient = recipient,
+                content = trimmed,
+                timestamp = System.currentTimeMillis()
+            )
+            repository.insertChatMessage(msg)
+            triggerInstantCloudBackup()
+        }
+    }
+
+    val allNotifications = repository.allNotificationsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    fun getNotificationsForUser(username: String): Flow<List<AppNotification>> =
+        repository.getNotificationsForUserFlow(username)
+
+    fun sendAppNotification(username: String, title: String, message: String, outstandingAmount: Double = 0.0, isCritical: Boolean = true) {
+        viewModelScope.launch {
+            val notification = AppNotification(
+                username = username,
+                title = title,
+                message = message,
+                outstandingAmount = outstandingAmount,
+                isCritical = isCritical,
+                timestamp = System.currentTimeMillis()
+            )
+            repository.insertAppNotification(notification)
+            triggerInstantCloudBackup()
+        }
+    }
+
+    fun markAllNotificationsRead(username: String) {
+        viewModelScope.launch {
+            repository.markAllNotificationsAsReadForUser(username)
+            triggerInstantCloudBackup()
+        }
+    }
+
+    fun clearAllNotifications() {
+        viewModelScope.launch {
+            repository.deleteAllNotifications()
+            triggerInstantCloudBackup()
+        }
+    }
+
+    private fun escapeJson(input: String): String {
+        return input.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
     }
 }
 

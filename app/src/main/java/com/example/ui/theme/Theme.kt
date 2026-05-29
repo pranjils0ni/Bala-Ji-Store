@@ -24,10 +24,10 @@ private val DarkColorScheme = darkColorScheme(
 private val LightColorScheme = lightColorScheme(
     primary = MainSaffron,
     onPrimary = Color.White,
-    primaryContainer = LightSurface,
+    primaryContainer = Color(0xFFEFF6FF), // extremely soft blue background
     onPrimaryContainer = DarkSaffron,
     secondary = SandAccent,
-    onSecondary = Color.Black,
+    onSecondary = Color.White,
     background = LightBackground,
     surface = LightSurface,
     onBackground = LightOnSurface,
@@ -37,11 +37,11 @@ private val LightColorScheme = lightColorScheme(
 
 @Composable
 fun MyApplicationTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = false, // Default to false for beautiful crisp white branding
     content: @Composable () -> Unit,
 ) {
-    // We enforce our signature Balaji Saffron theme to ensure branding consistency
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    // Enforce the stunning modern White Theme for clean, premium financial ledger aesthetics
+    val colorScheme = LightColorScheme
 
     MaterialTheme(
         colorScheme = colorScheme,
